@@ -55,6 +55,39 @@ def fmt_bytes(b: int) -> str:
     if b < 1073741824: return f"{b/1048576:.2f} MB"
     return f"{b/1073741824:.2f} GB"
 
+# __MEM_PATCHED__
+def _state_path():
+    return os.path.join(ROOT_DIR, ".eagle_viewer_state.json")
+
+def load_state():
+    sp = _state_path()
+    try:
+        if os.path.isfile(sp):
+            with open(sp, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                return d if isinstance(d, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+def save_state(d):
+    if not isinstance(d, dict):
+        return False
+    sp = _state_path()
+    tmp = sp + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, sp)
+        return True
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
 def init_db():
     with sqlite3.connect(DB_PATH, timeout=10.0) as c:
         c.execute("CREATE TABLE IF NOT EXISTS meta(path TEXT PRIMARY KEY,size INT,mtime INT,w INT,h INT)")
@@ -405,6 +438,12 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:14px;heigh
 .ma{display:flex;justify-content:flex-end;gap:8px}
 .tst{position:fixed;top:102px;left:50%;transform:translateX(-50%);background:var(--pop);color:var(--tx);border:1px solid var(--ac);padding:8px 16px;border-radius:8px;font-size:12px;opacity:0;pointer-events:none;transition:.18s;z-index:1350;box-shadow:0 8px 24px #0004}
 .tst.ok{border-color:var(--gn)}.tst.err{border-color:var(--dn)}.tst.show{opacity:1}
+
+.card.bmk .tw{border-color:#f59e0b!important;box-shadow:0 0 0 2px #f59e0b66!important}
+.bmk-tag{position:absolute;bottom:6px;left:6px;z-index:3;padding:2px 6px;border-radius:4px;background:#f59e0b;color:#111;font-size:10px;font-weight:700;pointer-events:none}
+.card.flash .tw{box-shadow:0 0 0 4px #3b82f6!important;transition:box-shadow .2s}
+.btn.bmkb{background:#f59e0b26!important;border-color:#f59e0b99!important;color:#fbbf24!important}
+:root[data-theme="light"] .btn.bmkb,:root[data-theme="warm"] .btn.bmkb{color:#b45309!important}
 </style></head><body>
 <div class="hdr"><div class="tb">
   <div class="grp"><div class="brand"><span class="dot"></span><span class="fn" id="fn">加载中...</span></div><span class="cnt" id="cnt">0 项</span><button class="btn" id="bRec">子目录</button></div>
@@ -649,7 +688,165 @@ $("thm").onchange=()=>{p.thm=$("thm").value;save();syncUI()};
 $("bRec").onclick=()=>{p.rec=!p.rec;save();syncUI();load()};$("bCap").onclick=()=>{p.cap=!p.cap;save();syncUI();srl()};
 $("bChk").onclick=()=>{p.chk=!p.chk;save();syncUI()};$("bRef").onclick=load;
 document.querySelectorAll(".seg button").forEach(b=>b.onclick=()=>{p.layout=b.dataset.l;save();syncUI();srl()});
-syncUI();load();
+
+// __MEM_UI__
+let memReady = false, memLast = "", memBm = "", memTimer = 0;
+
+function memBuild() {
+  return {
+    prefs: Object.assign({}, p),
+    lastPath: memLast,
+    bookmark: memBm,
+    copied: [...cp].slice(-5000),
+    updatedAt: Math.floor(Date.now() / 1000)
+  };
+}
+function memSave(now = false) {
+  if (!memReady) return;
+  clearTimeout(memTimer);
+  const run = () => {
+    const body = JSON.stringify(memBuild());
+    fetch("/api/state", { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(() => {});
+  };
+  if (now) run();
+  else memTimer = setTimeout(run, 600);
+}
+function memBeacon() {
+  if (!memReady) return;
+  const blob = new Blob([JSON.stringify(memBuild())], { type: "application/json" });
+  try { navigator.sendBeacon("/api/state", blob); } catch {}
+}
+function paintBm() {
+  mt.forEach(({ el, tw }, i) => {
+    const it = flt[i];
+    if (!it) return;
+    const isBm = !!memBm && it.path === memBm;
+    el.classList.toggle("bmk", isBm);
+    let tag = tw.querySelector(".bmk-tag");
+    if (isBm && !tag) {
+      tag = document.createElement("div");
+      tag.className = "bmk-tag";
+      tag.textContent = "书签";
+      tw.appendChild(tag);
+    } else if (!isBm && tag) {
+      tag.remove();
+    }
+  });
+  const bb = $("bJumpBm");
+  if (bb) bb.style.display = memBm ? "inline-flex" : "none";
+}
+function getItemY(idx) {
+  if (!ld || idx < 0) return -1;
+  if (ld.m === "g") return Math.floor(idx / ld.cols) * ld.rh;
+  if (ld.m === "j") return ld.cs[idx] ? ld.cs[idx].y : -1;
+  for (const col of ld.ci) {
+    for (const o of col) if (o.i === idx) return o.y;
+  }
+  return -1;
+}
+function jumpToPath(targetPath, label) {
+  if (!targetPath || !flt.length) return false;
+  const idx = flt.findIndex(x => x.path === targetPath);
+  if (idx < 0) { if (label) tst("当前筛选下找不到：" + targetPath, "err"); return false; }
+  const y = getItemY(idx);
+  if (y < 0) return false;
+  const top = gal.getBoundingClientRect().top + scrollY + y - 130;
+  window.scrollTo({ top: Math.max(0, top), behavior: "instant" });
+  requestAnimationFrame(() => {
+    ren();
+    paintBm();
+    const nd = mt.get(idx);
+    if (nd) {
+      nd.el.classList.add("flash");
+      setTimeout(() => nd.el.classList.remove("flash"), 1400);
+    }
+  });
+  if (label) tst(label + "：" + flt[idx].name, "ok");
+  return true;
+}
+function trackTopItem() {
+  if (!memReady || !flt.length || !ld) return;
+  const rc = gal.getBoundingClientRect();
+  const curTop = Math.max(0, -rc.top);
+  const vs = vis();
+  let best = null, bestD = 1e9;
+  for (const o of vs) {
+    const d = Math.abs(o.y - curTop);
+    if (d < bestD) { bestD = d; best = o; }
+  }
+  if (best && flt[best.i]) {
+    const np = flt[best.i].path;
+    if (np !== memLast) { memLast = np; memSave(false); }
+  }
+}
+
+// 顶部栏加「跳到上次」「跳到书签」按钮
+const tbar = document.querySelector(".tbar");
+const tstat = $("tstat");
+const bJumpLast = document.createElement("button");
+bJumpLast.className = "btn sm"; bJumpLast.textContent = "跳到上次";
+bJumpLast.onclick = () => { if (memLast) jumpToPath(memLast, "已跳到上次"); else tst("还没有浏览记录"); };
+const bJumpBm = document.createElement("button");
+bJumpBm.id = "bJumpBm"; bJumpBm.className = "btn sm bmkb"; bJumpBm.textContent = "跳到书签";
+bJumpBm.style.display = "none";
+bJumpBm.onclick = () => jumpToPath(memBm, "已跳到书签");
+tbar.insertBefore(bJumpLast, tstat);
+tbar.insertBefore(bJumpBm, tstat);
+
+// 右键菜单加「设为/取消书签」
+const cSep = document.createElement("div"); cSep.className = "sep"; ctx.appendChild(cSep);
+const cBm = document.createElement("div"); cBm.className = "ci2 w";
+cBm.innerHTML = "<span>设为书签标记</span><span>记忆</span>";
+cBm.onclick = () => {
+  const first = [...sel][0];
+  cCtx();
+  if (!first) return;
+  if (memBm === first) { memBm = ""; tst("已取消书签"); }
+  else { memBm = first; tst("已设为书签（下次可一键跳转）", "ok"); }
+  paintBm();
+  memSave(true);
+};
+ctx.appendChild(cBm);
+
+window.addEventListener("scroll", () => {
+  requestAnimationFrame(paintBm);
+  trackTopItem();
+}, { passive: true });
+window.addEventListener("beforeunload", memBeacon);
+window.addEventListener("pagehide", memBeacon);
+
+// 监听设置与复制变化自动存记忆文件
+const _origSave = save;
+let _saveHook = () => {};
+["sz","srt","sdir","thm","bRec","bCap","bChk","td"].forEach(id => {
+  const el = $(id);
+  if (el) el.addEventListener("change", () => memSave(false));
+});
+document.querySelectorAll(".seg button").forEach(b => b.addEventListener("click", () => setTimeout(() => memSave(false), 50)));
+window.addEventListener("click", () => setTimeout(() => { if (memReady) paintBm(); }, 40));
+
+// 启动时先读记忆文件 -> 恢复查看方式 -> 加载目录 -> 跳回上次/书签位置
+(async () => {
+  try {
+    const r = await fetch("/api/state");
+    const st = await r.json();
+    if (st && typeof st === "object") {
+      if (st.prefs && typeof st.prefs === "object") Object.assign(p, st.prefs);
+      if (Array.isArray(st.copied)) st.copied.forEach(x => cp.add(x));
+      if (typeof st.lastPath === "string") memLast = st.lastPath;
+      if (typeof st.bookmark === "string") memBm = st.bookmark;
+    }
+  } catch {}
+  syncUI();
+  await load();
+  memReady = true;
+  paintBm();
+  const jumpTarget = memBm || memLast;
+  if (jumpTarget) {
+    setTimeout(() => jumpToPath(jumpTarget, memBm ? "已回到书签位置" : "已回到上次位置"), 80);
+  }
+})();
+
 })();</script></body></html>"""
 
 class Handler(BaseHTTPRequestHandler):
@@ -708,6 +905,8 @@ class Handler(BaseHTTPRequestHandler):
                 np = os.path.normpath(ap)
                 subprocess.Popen(f'explorer /select,"{np}"' if os.name=="nt" else (["open","-R",np] if sys.platform=="darwin" else ["xdg-open",os.path.dirname(np)]))
                 return self._json({"ok": True})
+            if pt == "/api/state":
+                return self._json({"ok": save_state(d)})
             if pt == "/api/dims":
                 save_dims([(str(r[0]),int(r[1]),int(r[2]),int(r[3]),int(r[4])) for r in d if isinstance(r,list) and len(r)==5])
                 return self._json({"ok": True})
@@ -719,6 +918,7 @@ class Handler(BaseHTTPRequestHandler):
         if rt == "/":
             b = HTML.encode("utf-8"); self.send_response(200); self.send_header("Content-Type","text/html;charset=utf-8")
             self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b); return
+        if rt == "/api/state": return self._json(load_state())
         if rt == "/api/files":
             rec = parse_qs(pr.query).get("recursive",["0"])[0] == "1"
             return self._json({"rootDir":ROOT_DIR,"folderName":os.path.basename(ROOT_DIR) or ROOT_DIR,"hasPillow":HAS_PILLOW,"hasVideoThumb":HAS_VTHUMB,"files":scan_media(ROOT_DIR,rec)})
